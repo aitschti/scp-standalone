@@ -249,7 +249,7 @@ def _make_absolute(base, ref):
     return urllib.parse.urljoin(base, ref)
 
 def _shared_segment(key, download):
-    """Return (bytes, content_type) for a segment, downloading it only once when two requests come in.
+    """Return (bytes, headers) for a segment, downloading it only once when two requests come in.
 
     Returns None if the download failed, then the caller fetches it the normal way.
     """
@@ -659,17 +659,23 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 r = _fetch_with_retries(orig, headers=hdrs, method='GET')
                 if r.status_code != 200:
                     return None
-                return r.content, r.headers.get('Content-Type', 'video/mp4')
+                # Same headers as the direct way, so the player sees no difference
+                keep = {h: r.headers[h] for h in ('Content-Type', 'Accept-Ranges', 'ETag', 'Last-Modified', 'Cache-Control') if r.headers.get(h)}
+                keep.setdefault('Content-Type', 'video/mp4')
+                return r.content, keep
+            started = time.time()
             try:
                 shared = _shared_segment(norm, download)
             except Exception as e:
                 logger.debug("Shared segment fetch failed for %s: %s" % (orig, e))
                 shared = None
             if shared:
-                data, ctype = shared
+                data, keep = shared
+                logger.debug("Segment answered after %d ms (%d bytes): %s" % ((time.time() - started) * 1000, len(data), orig))
                 try:
                     self.send_response(200)
-                    self.send_header('Content-Type', ctype)
+                    for h, v in keep.items():
+                        self.send_header(h, v)
                     self.send_header('Content-Length', str(len(data)))
                     self.send_header('Connection', 'keep-alive')
                     self.end_headers()
