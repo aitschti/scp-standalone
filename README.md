@@ -88,7 +88,7 @@ The proxy accepts the following command-line arguments:
 - `/proxy/health` endpoint for monitoring.
 - Sound with Kodi inputstream.adaptive (`--split-audio`); every segment is still fetched from the CDN only once.
 - Follows a restarted stream on its new server (continued numbering, standard HLS `#EXT-X-DISCONTINUITY`).
-- Ends playback cleanly when the model goes to a group show, private or offline (standard HLS `#EXT-X-ENDLIST`), instead of a frozen picture.
+- Ends playback cleanly when the model goes to a group show, private or offline (standard HLS `#EXT-X-ENDLIST`), so the player stops instead of waiting.
 
 ## Health check
 
