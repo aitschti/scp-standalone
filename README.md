@@ -2,6 +2,18 @@
 
 This project provides a standalone proxy server for streaming from the Stripchat platform. The proxy allows users to fetch streams by specifying a username from the command line or dynamically via HTTP requests. It automatically selects an available port if none is specified and logs the URL to be used for streaming. It also handles the decoding of the newly added scrambling of playlist file urls by Stripchat.
 
+## Changes
+
+### 2026-12-11
+
+- Fix: works again after the Stripchat API change (the stream name is missing now, the model id is used instead).
+- New: `--cdn` to choose the CDN domain, `auto` picks the first one that delivers.
+- New: `--split-audio` for sound in Kodi inputstream.adaptive, each segment is fetched from the CDN only once.
+- New: stream check, follows a restarted stream and ends playback cleanly when the stream is gone (`--no-stream-check` turns it off).
+- New: `/proxy/health` endpoint for monitoring.
+- New: playlists use relative URLs, so the proxy also works behind a reverse proxy.
+- New: `--no-segment-cache` for comparison tests.
+
 ## Files
 
 - **scp-standalone-v2.py**: The sc v2 proxy implementation. Handles v2 playlist decryption with key matching. Uses `keys.txt` for key storage in `pkey:pdkey` format.
@@ -89,18 +101,6 @@ The proxy accepts the following command-line arguments:
 - Sound with Kodi inputstream.adaptive (`--split-audio`); every segment is still fetched from the CDN only once.
 - Follows a restarted stream on its new server (continued numbering, standard HLS `#EXT-X-DISCONTINUITY`).
 - Ends playback cleanly when the model goes to a group show, private or offline (standard HLS `#EXT-X-ENDLIST`), so the player stops instead of waiting.
-
-## Changes
-
-### 2026-12-11
-
-- Fix: works again after the Stripchat API change (the stream name is missing now, the model id is used instead).
-- New: `--cdn` to choose the CDN domain, `auto` picks the first one that delivers.
-- New: `--split-audio` for sound in Kodi inputstream.adaptive, each segment is fetched from the CDN only once.
-- New: stream check, follows a restarted stream and ends playback cleanly when the stream is gone (`--no-stream-check` turns it off).
-- New: `/proxy/health` endpoint for monitoring.
-- New: playlists use relative URLs, so the proxy also works behind a reverse proxy.
-- New: `--no-segment-cache` for comparison tests.
 
 ## Health check
 
