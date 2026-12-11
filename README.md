@@ -64,6 +64,9 @@ The proxy accepts the following command-line arguments:
 - `--cdn <auto|com|net|org|media>` (optional, default: `auto`): CDN domain (doppiocdn.*) for the stream playlists. `auto` tries them in that order and keeps the first one that delivers, which also skips domains blocked in your country or by your DNS. A fixed value uses only that domain.
 
 - `--split-audio` (optional, flag): Also lists the audio as its own track. Needed for sound with Kodi inputstream.adaptive. The player then requests every segment twice, the proxy fetches it from the CDN only once. Leave it off for other players.
+
+- `--no-segment-cache` (optional, flag): With `--split-audio`, fetch every segment request from the CDN instead of sharing one download between the video and audio request. Only meant for comparison tests.
+
 - `--verbose` (optional, flag): Enables verbose logging, which includes debug messages from the proxy handler in addition to standard info logs. Useful for troubleshooting.
 
 - `-h` or `--help`: Displays help information about all available arguments.

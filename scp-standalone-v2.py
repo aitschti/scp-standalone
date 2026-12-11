@@ -79,6 +79,8 @@ _init_cache = {}
 _segment_cache = {}
 _segment_pending = {}
 _segment_lock = threading.Lock()
+# Off with --no-segment-cache (for comparison tests)
+_segment_cache_on = True
 SEGMENT_CACHE_SIZE = 8
 
 # Global flag to halt requests after key fault detection
@@ -518,7 +520,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # Playlists often carry a query (.m3u8?playlistType=...), so check the path
         is_segment = not urllib.parse.urlparse(orig).path.endswith('.m3u8')
         # FFmpeg asks with "Range: bytes=0-", that is the whole file as well
-        if _split_audio and is_segment and upstream_headers.get('Range', 'bytes=0-') == 'bytes=0-':
+        if _split_audio and _segment_cache_on and is_segment and upstream_headers.get('Range', 'bytes=0-') == 'bytes=0-':
             def download():
                 logger.debug("Fetching segment from CDN: %s" % orig)
                 hdrs = {k: v for k, v in upstream_headers.items() if k != 'Range'}
@@ -544,6 +546,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     logger.debug("Client disconnected during segment response for %s: %s" % (orig, e))
                 return
 
+        if is_segment:
+            logger.debug("Fetching segment from CDN (uncached): %s" % orig)
         try:
             resp = _fetch_with_retries(orig, headers=upstream_headers, method='GET')
         except Exception as e:
@@ -910,6 +914,7 @@ def main():
     parser.add_argument('--best', action='store_true', help='Use best quality only playlist instead of variants playlist')
     parser.add_argument('--cdn', choices=['auto'] + list(CDN_DOMAINS), default='auto', help='CDN domain for the playlists (default: auto, first one that works)')
     parser.add_argument('--split-audio', action='store_true', help='List the audio as its own rendition in the master playlist (needed for sound with Kodi inputstream.adaptive)')
+    parser.add_argument('--no-segment-cache', action='store_true', help='With --split-audio: fetch every segment request from the CDN (no shared cache)')
     parser.add_argument('--verbose', action='store_true', help='Enable verbose logging (includes debug messages from ProxyHandler)')
     args = parser.parse_args()
 
@@ -928,6 +933,9 @@ def main():
 
     global _split_audio
     _split_audio = args.split_audio
+
+    global _segment_cache_on
+    _segment_cache_on = not args.no_segment_cache
 
     # Configure proxy if provided
     if args.proxy:
