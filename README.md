@@ -90,6 +90,18 @@ The proxy accepts the following command-line arguments:
 - Follows a restarted stream on its new server (continued numbering, standard HLS `#EXT-X-DISCONTINUITY`).
 - Ends playback cleanly when the model goes to a group show, private or offline (standard HLS `#EXT-X-ENDLIST`), so the player stops instead of waiting.
 
+## Changes
+
+### 2026-12-11
+
+- Fix: works again after the Stripchat API change (the stream name is missing now, the model id is used instead).
+- New: `--cdn` to choose the CDN domain, `auto` picks the first one that delivers.
+- New: `--split-audio` for sound in Kodi inputstream.adaptive, each segment is fetched from the CDN only once.
+- New: stream check, follows a restarted stream and ends playback cleanly when the stream is gone (`--no-stream-check` turns it off).
+- New: `/proxy/health` endpoint for monitoring.
+- New: playlists use relative URLs, so the proxy also works behind a reverse proxy.
+- New: `--no-segment-cache` for comparison tests.
+
 ## Health check
 
 `GET /proxy/health` (or `HEAD /proxy/health`). The extra path part keeps it clear of usernames, which cannot contain a slash. It answers with `{"status": "ok", "uptime_seconds": 123}`. Useful for a Docker healthcheck or a monitoring tool like Uptime Kuma, e.g.:
