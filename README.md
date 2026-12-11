@@ -61,6 +61,9 @@ The proxy accepts the following command-line arguments:
 
 - `--best` (optional, flag): Forces the proxy to use the best quality playlist instead of the variants playlist. This serves a single high-quality stream directly, bypassing quality selection options. This may improve quality for some players (no switching).
 
+- `--cdn <auto|com|net|org|media>` (optional, default: `auto`): CDN domain (doppiocdn.*) for the stream playlists. `auto` tries them in that order and keeps the first one that delivers, which also skips domains blocked in your country or by your DNS. A fixed value uses only that domain.
+
+- `--split-audio` (optional, flag): Also lists the audio as its own track. Needed for sound with Kodi inputstream.adaptive. The player then requests every segment twice, the proxy fetches it from the CDN only once. Leave it off for other players.
 - `--verbose` (optional, flag): Enables verbose logging, which includes debug messages from the proxy handler in addition to standard info logs. Useful for troubleshooting.
 
 - `-h` or `--help`: Displays help information about all available arguments.
@@ -75,6 +78,38 @@ The proxy accepts the following command-line arguments:
 - Supports multiple concurrent connections for simultaneous users.
 - Mimics browser-like behavior with appropriate headers.
 - Optionally uses a proxy server for all requests.
+- Picks a working CDN domain automatically (`--cdn auto`).
+- Rewritten playlists use relative URLs, so the proxy also works behind a reverse proxy.
+- `/proxy/health` endpoint for monitoring.
+
+## Health check
+
+`GET /proxy/health` (or `HEAD /proxy/health`). The extra path part keeps it clear of usernames, which cannot contain a slash. It answers with `{"status": "ok", "uptime_seconds": 123}`. Useful for a Docker healthcheck or a monitoring tool like Uptime Kuma, e.g.:
+
+```cmd
+curl http://<host>:<port>/proxy/health
+```
+
+## Running behind a reverse proxy
+
+The proxy is meant for private use in your own network. If you want TLS or a host name in front of it (e.g. for a browser extension on an https page), put it behind nginx or Caddy and keep access limited to your own network. The proxy itself has no authentication.
+
+nginx example:
+
+```nginx
+location / {
+    # Address and port of scp-standalone
+    proxy_pass http://127.0.0.1:8099;
+    proxy_buffering off;
+
+    # Only your own network, nothing from outside
+    allow 127.0.0.1;
+    allow 192.168.0.0/16;
+    deny all;
+}
+```
+
+Because the playlists only contain relative URLs, it also works under a sub path (`location /scp/ { proxy_pass http://127.0.0.1:8099/; ... }`).
 
 ## License
 

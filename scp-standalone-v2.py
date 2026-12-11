@@ -9,8 +9,12 @@ import hashlib
 import re
 import os
 import time
+import json
 import logging
 import argparse
+
+# For the uptime in /proxy/health
+START_TIME = time.time()
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -41,12 +45,26 @@ FORWARD_HEADERS = {
 API_ENDPOINT_MODEL_WITH_ID = "https://stripchat.com/api/front/v2/models/{}/cam"
 API_ENDPOINT_USERID = "https://stripchat.com/api/front/users/user-ids/{}"
 
-# M3U8 URL Template
-M3U8_BASE_URL = "https://edge-hls.doppiocdn.com/hls/{}/master/{}_auto.m3u8"
-M3U8_BESTONLY_URL = "https://edge-hls.doppiocdn.com/hls/{}/master/{}.m3u8"
+# M3U8 URL Template (domain, stream name, stream name, "_auto" or "")
+M3U8_URL = "https://edge-hls.{}/hls/{}/master/{}{}.m3u8"
+
+# CDN domains, tried in this order with --cdn auto (some are blocked in some countries)
+CDN_DOMAINS = {
+    'com': 'doppiocdn.com',
+    'net': 'doppiocdn.net',
+    'org': 'doppiocdn.org',
+    'media': 'doppiocdn.media',
+}
 
 # Global flag for using best quality playlist
 _use_best = False
+
+# Announce the audio as a separate rendition (--split-audio, for inputstream.adaptive)
+_split_audio = False
+
+# CDN choice from --cdn and the last domain that worked in auto mode
+_cdn_choice = 'auto'
+_cdn_working = None
 
 # Tunables
 REQUEST_TIMEOUT = 5
@@ -55,6 +73,13 @@ CHUNK_SIZE = 64 * 1024
 
 # Global cache for init segments
 _init_cache = {}
+
+# Last segments for --split-audio: ISA asks for every segment twice (video and audio),
+# so the second request is served from here instead of the CDN
+_segment_cache = {}
+_segment_pending = {}
+_segment_lock = threading.Lock()
+SEGMENT_CACHE_SIZE = 8
 
 # Global flag to halt requests after key fault detection
 _key_fault_detected = False
@@ -211,6 +236,36 @@ def _extract_psch_and_pkey(m3u8_text):
 def _make_absolute(base, ref):
     return urllib.parse.urljoin(base, ref)
 
+def _shared_segment(key, download):
+    """Return (bytes, content_type) for a segment, downloading it only once when two requests come in.
+
+    Returns None if the download failed, then the caller fetches it the normal way.
+    """
+    with _segment_lock:
+        if key in _segment_cache:
+            return _segment_cache[key]
+        event = _segment_pending.get(key)
+        owner = event is None
+        if owner:
+            event = _segment_pending[key] = threading.Event()
+    if not owner:
+        # Same segment is already on its way, wait for it
+        event.wait(REQUEST_TIMEOUT * 2)
+        with _segment_lock:
+            return _segment_cache.get(key)
+    result = None
+    try:
+        result = download()
+    finally:
+        with _segment_lock:
+            if result is not None:
+                _segment_cache[key] = result
+                while len(_segment_cache) > SEGMENT_CACHE_SIZE:
+                    _segment_cache.pop(next(iter(_segment_cache)))
+            _segment_pending.pop(key, None)
+            event.set()
+    return result
+
 def _fetch_with_retries(url, headers=None, timeout=REQUEST_TIMEOUT, retries=MAX_FETCH_RETRIES, method='GET'):
     """Fetch URL with retries using requests.Session. Returns response or raises exception."""
     last_exc = None
@@ -243,6 +298,25 @@ def _normalize_strip_psch_pkey(url: str) -> str:
     except Exception:
         return url
 
+def _add_audio_renditions(lines):
+    """Announce the muxed audio as its own rendition in a master playlist (same variant URL).
+
+    inputstream.adaptive only takes the video track from muxed fMP4 segments, so without this there is no sound.
+    The audio URL gets an extra parameter, with the identical URL ISA mixes up both playlists and the video stalls.
+    """
+    if not any(l.startswith('#EXT-X-STREAM-INF') for l in lines):
+        return lines
+    media, result = [], []
+    for idx, line in enumerate(lines):
+        if line.startswith('#EXT-X-STREAM-INF') and idx + 1 < len(lines):
+            group = f"aud{len(media)}"
+            media.append(f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="{group}",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="{lines[idx + 1].strip()}&track=audio"')
+            line = f'{line},AUDIO="{group}"'
+        result.append(line)
+    # The renditions go after the header lines, before the first variant
+    first = next(i for i, l in enumerate(result) if l.startswith('#EXT-X-STREAM-INF'))
+    return result[:first] + media + result[first:]
+
 class _ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -263,9 +337,26 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except Exception as e:
             logger.error(f"Unexpected error in request handler: {e}")
 
+    def _send_health(self, with_body=True):
+        """Small status answer for monitoring (Docker healthcheck, Uptime Kuma etc.)."""
+        body = json.dumps({"status": "ok", "uptime_seconds": int(time.time() - START_TIME)}).encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        if with_body:
+            try:
+                self.wfile.write(body)
+            except Exception:
+                pass
+
     def do_HEAD(self):
         """Handle HEAD requests so clients can probe resources (avoid 501)."""
         path = self.path
+        if path.rstrip('/') == '/proxy/health':
+            self._send_health(with_body=False)
+            return
         qs = urllib.parse.urlparse(path).query
         params = urllib.parse.parse_qs(qs)
         
@@ -341,6 +432,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path
+        if path.rstrip('/') == '/proxy/health':
+            self._send_health()
+            return
         qs = urllib.parse.urlparse(path).query
         params = urllib.parse.parse_qs(qs)
         
@@ -421,6 +515,35 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if v:
                 upstream_headers[hdr] = v
 
+        # Playlists often carry a query (.m3u8?playlistType=...), so check the path
+        is_segment = not urllib.parse.urlparse(orig).path.endswith('.m3u8')
+        # FFmpeg asks with "Range: bytes=0-", that is the whole file as well
+        if _split_audio and is_segment and upstream_headers.get('Range', 'bytes=0-') == 'bytes=0-':
+            def download():
+                logger.debug("Fetching segment from CDN: %s" % orig)
+                hdrs = {k: v for k, v in upstream_headers.items() if k != 'Range'}
+                r = _fetch_with_retries(orig, headers=hdrs, method='GET')
+                if r.status_code != 200:
+                    return None
+                return r.content, r.headers.get('Content-Type', 'video/mp4')
+            try:
+                shared = _shared_segment(norm, download)
+            except Exception as e:
+                logger.debug("Shared segment fetch failed for %s: %s" % (orig, e))
+                shared = None
+            if shared:
+                data, ctype = shared
+                try:
+                    self.send_response(200)
+                    self.send_header('Content-Type', ctype)
+                    self.send_header('Content-Length', str(len(data)))
+                    self.send_header('Connection', 'keep-alive')
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError, OSError) as e:
+                    logger.debug("Client disconnected during segment response for %s: %s" % (orig, e))
+                return
+
         try:
             resp = _fetch_with_retries(orig, headers=upstream_headers, method='GET')
         except Exception as e:
@@ -483,7 +606,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 text = resp.text  # requests handles decompression
                 text = _decode_m3u8_mouflon_files(text)
                 psch, pkey = _extract_psch_and_pkey(text)
-                host, port = self.server.server_address # type: ignore
 
                 def _inject_and_proxy(abs_url: str) -> str:
                     # Always use v2 (reverse + decrypt algorithm)
@@ -494,7 +616,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         q['pkey'] = [pkey]
                     new_q = urllib.parse.urlencode({k: v[0] for k, v in q.items()})
                     abs2 = urllib.parse.urlunsplit((pr.scheme, pr.netloc, pr.path, new_q, pr.fragment))
-                    return f'http://{host}:{port}/?url=' + urllib.parse.quote(abs2, safe='')
+                    # Relative, so it also works behind a reverse proxy (other host, https, sub path)
+                    return '?url=' + urllib.parse.quote(abs2, safe='')
 
                 def _rewrite_uri_attr(line: str) -> str:
                     m = re.search(r'URI=(?:"([^"]+)"|([^,]+))', line, flags=re.IGNORECASE)
@@ -529,6 +652,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         continue
 
                     out.append(line)
+
+                if _split_audio:
+                    out = _add_audio_renditions(out)
 
                 # Join rewritten playlist and run cleanup after decryption/rewrites
                 out_text = "\n".join(out) + "\n"
@@ -699,6 +825,33 @@ def _resolve_user_id(username):
         logger.error(f"Failed to resolve model id for {username}: {e}")
         return None
 
+def _pick_cdn(stream_name):
+    """Return the master M3U8 URL on the chosen CDN, in auto mode on the first domain that answers."""
+    global _cdn_working
+    suffix = "" if _use_best else "_auto"
+    if _cdn_choice != 'auto':
+        return M3U8_URL.format(CDN_DOMAINS[_cdn_choice], stream_name, stream_name, suffix)
+
+    # Last working domain first, then the rest in list order
+    domains = list(CDN_DOMAINS.values())
+    if _cdn_working in domains:
+        domains.remove(_cdn_working)
+        domains.insert(0, _cdn_working)
+    for domain in domains:
+        url = M3U8_URL.format(domain, stream_name, stream_name, suffix)
+        try:
+            resp = _global_session.get(url, headers=FORWARD_HEADERS, timeout=REQUEST_TIMEOUT)
+            if resp.status_code == 200:
+                if domain != _cdn_working:
+                    logger.info(f"Using CDN {domain}")
+                    _cdn_working = domain
+                return url
+            logger.warning(f"CDN {domain} answered with HTTP {resp.status_code}, trying next")
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"CDN {domain} not reachable ({type(e).__name__}), trying next")
+    logger.error("No CDN domain delivered the playlist")
+    return None
+
 def fetch_stream_url(username):
     """Fetch the M3U8 URL for the given username."""
     # Strip .m3u8 from username if present
@@ -736,10 +889,11 @@ def fetch_stream_url(username):
         if not user_data["isLive"] or user_data["status"] != "public":
             logger.error(f"Stream offline or private (status: {user_data['status']})")
             return None
-        stream_name = data["cam"]["streamName"]
-        # Choose URL template based on --best flag
-        url_template = M3U8_BESTONLY_URL if _use_best else M3U8_BASE_URL
-        m3u8_url = url_template.format(stream_name, stream_name)
+        # The API no longer sends streamName (Dec 2026); the static playlist URL uses the model id
+        stream_name = data["cam"].get("streamName") or user_id
+        m3u8_url = _pick_cdn(stream_name)
+        if not m3u8_url:
+            return None
         # Cache the result
         _username_m3u8_cache[username] = (now, m3u8_url)
         return m3u8_url
@@ -754,6 +908,8 @@ def main():
     parser.add_argument('--host', type=str, default='127.0.0.1', help='Host to bind to (default: 127.0.0.1)')
     parser.add_argument('--proxy', type=str, help='Proxy URL (e.g., socks4://ip:port or http://ip:port). Optional.')
     parser.add_argument('--best', action='store_true', help='Use best quality only playlist instead of variants playlist')
+    parser.add_argument('--cdn', choices=['auto'] + list(CDN_DOMAINS), default='auto', help='CDN domain for the playlists (default: auto, first one that works)')
+    parser.add_argument('--split-audio', action='store_true', help='List the audio as its own rendition in the master playlist (needed for sound with Kodi inputstream.adaptive)')
     parser.add_argument('--verbose', action='store_true', help='Enable verbose logging (includes debug messages from ProxyHandler)')
     args = parser.parse_args()
 
@@ -766,6 +922,12 @@ def main():
     # Set global flag for best quality
     global _use_best
     _use_best = args.best
+
+    global _cdn_choice
+    _cdn_choice = args.cdn
+
+    global _split_audio
+    _split_audio = args.split_audio
 
     # Configure proxy if provided
     if args.proxy:
