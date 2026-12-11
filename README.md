@@ -15,6 +15,7 @@ This project provides a standalone proxy server for streaming from the Stripchat
 - New: `--no-segment-cache` for comparison tests.
 - New: `--source-ip` to send all requests from one local address, for machines with several network interfaces (suggested in #25).
 - Fix: stream check, a restarted stream that keeps its own discontinuity count no longer doubles the discontinuity sequence (Kodi crashed on it).
+- Fix: proxy URLs in the playlist carry the upstream file name (`<name>?url=...`). Newer FFmpeg versions (tested with 9.1) refuse HLS URLs without an allowed file extension, so FFmpeg 9 and players built on it, e.g. FFmpegDirect on Kodi 22, did not open the stream. Older versions work either way.
 
 ## Files
 
