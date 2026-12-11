@@ -448,6 +448,7 @@ def _continue_numbering(text, move):
     if move['first'] is None:
         move['first'] = seq
         move['offset'] = max(0, move['old_end'] - seq)
+        move['first_disc'] = disc
     lines, out, idx, tagged = text.splitlines(), [], 0, False
     for line in lines:
         if line.startswith('#EXT-X-MEDIA-SEQUENCE:') or line.startswith('#EXT-X-DISCONTINUITY-SEQUENCE:'):
@@ -458,9 +459,10 @@ def _continue_numbering(text, move):
                 tagged = True
             idx += 1
         out.append(line)
-    # The discontinuity sequence goes up by one once the marked segment has left the window
+    # The discontinuity sequence goes up by one once the marked segment has left the window.
+    # Only count the new playlist's own breaks since we started following it, a moved stream keeps its old count.
     header = [f'#EXT-X-MEDIA-SEQUENCE:{seq + move["offset"]}',
-              f'#EXT-X-DISCONTINUITY-SEQUENCE:{move["old_disc"] + disc + (0 if tagged else 1)}']
+              f'#EXT-X-DISCONTINUITY-SEQUENCE:{move["old_disc"] + disc - move["first_disc"] + (0 if tagged else 1)}']
     first_tag = next((i for i, l in enumerate(out) if l.startswith('#EXT-X-TARGETDURATION')), 1)
     return '\n'.join(out[:first_tag + 1] + header + out[first_tag + 1:]) + '\n'
 

@@ -14,6 +14,7 @@ This project provides a standalone proxy server for streaming from the Stripchat
 - New: playlists use relative URLs, so the proxy also works behind a reverse proxy.
 - New: `--no-segment-cache` for comparison tests.
 - New: `--source-ip` to send all requests from one local address, for machines with several network interfaces (suggested in #25).
+- Fix: stream check, a restarted stream that keeps its own discontinuity count no longer doubles the discontinuity sequence (Kodi crashed on it).
 
 ## Files
 
