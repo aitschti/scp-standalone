@@ -10,6 +10,7 @@ import re
 import os
 import time
 import json
+import socket
 import logging
 import argparse
 
@@ -27,6 +28,25 @@ _global_session = requests.Session()
 adapter = HTTPAdapter(pool_connections=30, pool_maxsize=30)
 _global_session.mount('https://', adapter)
 _global_session.mount('http://', adapter)
+
+class _SourceIPAdapter(HTTPAdapter):
+    """HTTPAdapter that opens every connection from one local address (--source-ip).
+
+    For machines with several network interfaces, e.g. LAN plus VPN, to pick the one that talks to Stripchat.
+    """
+    def __init__(self, source_ip, **kwargs):
+        # Set before super().__init__, which already creates the pool manager
+        self._source_address = (source_ip, 0)
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs['source_address'] = self._source_address
+        super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        # Also with --proxy, the connection to the proxy starts from this address
+        proxy_kwargs.setdefault('source_address', self._source_address)
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
 
 # Headers for browser-like requests
 FORWARD_HEADERS = {
@@ -1083,6 +1103,7 @@ def main():
     parser.add_argument('--port', type=int, default=0, help='Port to run the proxy on (default: auto)')
     parser.add_argument('--host', type=str, default='127.0.0.1', help='Host to bind to (default: 127.0.0.1)')
     parser.add_argument('--proxy', type=str, help='Proxy URL (e.g., socks4://ip:port or http://ip:port). Optional.')
+    parser.add_argument('--source-ip', type=str, help='Local IP address for all outgoing requests (choose the network interface). Optional.')
     parser.add_argument('--best', action='store_true', help='Use best quality only playlist instead of variants playlist')
     parser.add_argument('--cdn', choices=['auto'] + list(CDN_DOMAINS), default='auto', help='CDN domain for the playlists (default: auto, first one that works)')
     parser.add_argument('--split-audio', action='store_true', help='List the audio as its own rendition in the master playlist (needed for sound with Kodi inputstream.adaptive)')
@@ -1112,6 +1133,20 @@ def main():
 
     global _stream_check
     _stream_check = not args.no_stream_check
+
+    # Send all requests from this local address (several network interfaces)
+    if args.source_ip:
+        try:
+            # Fails right away if the address does not belong to this machine
+            with socket.socket(socket.AF_INET6 if ':' in args.source_ip else socket.AF_INET) as probe:
+                probe.bind((args.source_ip, 0))
+        except OSError as e:
+            logger.error(f"--source-ip {args.source_ip} cannot be used on this machine: {e}")
+            sys.exit(1)
+        source_adapter = _SourceIPAdapter(args.source_ip, pool_connections=30, pool_maxsize=30)
+        _global_session.mount('https://', source_adapter)
+        _global_session.mount('http://', source_adapter)
+        logger.info(f"Outgoing requests from {args.source_ip}")
 
     # Configure proxy if provided
     if args.proxy:

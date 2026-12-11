@@ -13,6 +13,7 @@ This project provides a standalone proxy server for streaming from the Stripchat
 - New: `/proxy/health` endpoint for monitoring.
 - New: playlists use relative URLs, so the proxy also works behind a reverse proxy.
 - New: `--no-segment-cache` for comparison tests.
+- New: `--source-ip` to send all requests from one local address, for machines with several network interfaces (suggested in #25).
 
 ## Files
 
@@ -70,6 +71,8 @@ The proxy accepts the following command-line arguments:
 - `--host <host>` (optional, string, default: '127.0.0.1'): Specifies the host address for the proxy server to bind to. Defaults to localhost (127.0.0.1) for local access.
 
 - `--proxy <proxy_url>` (optional, string): Specifies a proxy URL to use for all HTTP/HTTPS requests (e.g., `socks4://ip:port` or `http://ip:port`). This is optional and allows routing traffic through a proxy server. Requires the `PySocks` library for SOCKS proxies.
+
+- `--source-ip <ip>` (optional, string): Local IP address for all outgoing requests (Stripchat API and CDN). Useful with several network interfaces, e.g. LAN plus VPN, to choose the one that is used. Windows normally sends the traffic out of the interface that owns the address; on Linux this may need a matching routing rule (policy routing), otherwise the default route is used. The proxy exits at start if the address does not belong to the machine.
 
 - `--best` (optional, flag): Forces the proxy to use the best quality playlist instead of the variants playlist. This serves a single high-quality stream directly, bypassing quality selection options. This may improve quality for some players (no switching).
 
