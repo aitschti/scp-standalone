@@ -814,8 +814,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         q['pkey'] = [pkey]
                     new_q = urllib.parse.urlencode({k: v[0] for k, v in q.items()})
                     abs2 = urllib.parse.urlunsplit((pr.scheme, pr.netloc, pr.path, new_q, pr.fragment))
-                    # Relative, so it also works behind a reverse proxy (other host, https, sub path)
-                    return '?url=' + urllib.parse.quote(abs2, safe='')
+                    # Relative, so it also works behind a reverse proxy (other host, https, sub path).
+                    # The upstream file name goes in the path. Without it FFmpegDirect on Kodi 22 (FFmpeg 9)
+                    # did not open the stream. Only the url parameter is read, the name is ignored.
+                    name = urllib.parse.quote(pr.path.rsplit('/', 1)[-1] or 'x')
+                    return name + '?url=' + urllib.parse.quote(abs2, safe='')
 
                 def _rewrite_uri_attr(line: str) -> str:
                     m = re.search(r'URI=(?:"([^"]+)"|([^,]+))', line, flags=re.IGNORECASE)
