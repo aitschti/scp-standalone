@@ -83,6 +83,15 @@ _segment_lock = threading.Lock()
 _segment_cache_on = True
 SEGMENT_CACHE_SIZE = 8
 
+# When a variant playlist disappears (--no-stream-check turns this off): ask the API what happened.
+# Public again: follow the new playlist. Group show, private or offline: tell the player the stream ended.
+_stream_check = True
+_status_cache = {}      # model id -> (time, status, is_live, stream name)
+STATUS_TTL = 10         # players ask every 2 s, for video and audio, so keep the answer a moment
+_variant_moves = {}     # requested variant URL -> new upstream URL plus sequence numbers to continue from
+_variant_state = {}     # requested variant URL -> (media sequence, segments, discontinuity sequence) last served
+_move_lock = threading.Lock()
+
 # Global flag to halt requests after key fault detection
 _key_fault_detected = False
 
@@ -319,6 +328,123 @@ def _add_audio_renditions(lines):
     first = next(i for i, l in enumerate(result) if l.startswith('#EXT-X-STREAM-INF'))
     return result[:first] + media + result[first:]
 
+def _variant_model(url):
+    """Return (model id, suffix like '_480p' or '') for a variant playlist URL, or (None, None)."""
+    m = re.search(r'/(\d+)/\1(_[^/.]+)?\.m3u8$', urllib.parse.urlparse(url).path)
+    return (m.group(1), m.group(2) or '') if m else (None, None)
+
+def _cam_status(model_id):
+    """Return (status, is_live, stream name) from the cam API, cached for STATUS_TTL. None if the API fails."""
+    now = time.time()
+    cached = _status_cache.get(model_id)
+    if cached and now - cached[0] < STATUS_TTL:
+        return cached[1:]
+    try:
+        resp = _global_session.get(API_ENDPOINT_MODEL_WITH_ID.format(model_id), timeout=REQUEST_TIMEOUT, headers={
+            "X-Requested-With": "XMLHttpRequest",
+            "User-Agent": FORWARD_HEADERS["User-Agent"],
+        })
+        data = resp.json()
+        user = data["user"]["user"]
+        result = (user.get("status") or "unknown", bool(user.get("isLive")),
+                  (data.get("cam") or {}).get("streamName") or model_id)
+    except Exception as e:
+        logger.warning(f"Status check for model {model_id} failed: {e}")
+        return None
+    _status_cache[model_id] = (now,) + result
+    return result
+
+def _playlist_numbers(text):
+    """Return (media sequence, number of segments, discontinuity sequence) of a media playlist."""
+    seq = re.search(r'^#EXT-X-MEDIA-SEQUENCE:(\d+)', text, flags=re.MULTILINE)
+    disc = re.search(r'^#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)', text, flags=re.MULTILINE)
+    count = len(re.findall(r'^#EXTINF', text, flags=re.MULTILINE))
+    return (int(seq.group(1)) if seq else 0, count, int(disc.group(1)) if disc else 0)
+
+def _check_stream_gone(key, url):
+    """A variant playlist answered with an error. Return ('moved', new URL), ('ended', status) or None.
+
+    None means it looks like a short hiccup, the error goes to the player as before.
+    """
+    model_id, suffix = _variant_model(url)
+    if not model_id:
+        return None
+    info = _cam_status(model_id)
+    if info is None:
+        return None
+    status, is_live, stream_name = info
+    if status != 'public' or not is_live:
+        return ('ended', status if is_live else 'offline')
+
+    # Still public: the stream was restarted, probably on another server. Find the same quality again.
+    master_url = _pick_cdn(stream_name)
+    if not master_url:
+        return None
+    try:
+        resp = _fetch_with_retries(master_url)
+        if resp.status_code != 200:
+            return None
+        text = resp.text
+    except Exception:
+        return None
+    new_url = None
+    if '#EXT-X-STREAM-INF' not in text:
+        new_url = master_url  # --best: the "master" is the media playlist itself
+    else:
+        for line in text.splitlines():
+            line = line.strip()
+            if line and not line.startswith('#'):
+                cand = _make_absolute(master_url, line)
+                if _variant_model(cand) == (model_id, suffix):
+                    new_url = cand
+                    break
+    if not new_url:
+        return None
+    # Keep psch/pkey of the old URL, the CDN needs them
+    old_q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    pr = urllib.parse.urlsplit(new_url)
+    q = urllib.parse.parse_qs(pr.query)
+    for k in ('psch', 'pkey'):
+        if k in old_q and k not in q:
+            q[k] = old_q[k]
+    new_url = urllib.parse.urlunsplit((pr.scheme, pr.netloc, pr.path, urllib.parse.urlencode({k: v[0] for k, v in q.items()}), ''))
+    if _normalize_strip_psch_pkey(new_url) == _normalize_strip_psch_pkey(url):
+        return None  # same playlist, nothing moved
+    with _move_lock:
+        seq, count, disc = _variant_state.get(key, (0, 0, 0))
+        _variant_moves[key] = {'url': new_url, 'old_end': seq + count, 'old_disc': disc, 'first': None, 'offset': 0}
+    logger.info(f"Stream of model {model_id} restarted, following the new playlist")
+    return ('moved', new_url)
+
+def _continue_numbering(text, move):
+    """Shift sequence numbers of a followed playlist so they go on after the old one, mark the break."""
+    seq, _, disc = _playlist_numbers(text)
+    if move['first'] is None:
+        move['first'] = seq
+        move['offset'] = max(0, move['old_end'] - seq)
+    lines, out, idx, tagged = text.splitlines(), [], 0, False
+    for line in lines:
+        if line.startswith('#EXT-X-MEDIA-SEQUENCE:') or line.startswith('#EXT-X-DISCONTINUITY-SEQUENCE:'):
+            continue
+        if line.startswith('#EXTINF'):
+            if seq + idx == move['first']:
+                out.append('#EXT-X-DISCONTINUITY')
+                tagged = True
+            idx += 1
+        out.append(line)
+    # The discontinuity sequence goes up by one once the marked segment has left the window
+    header = [f'#EXT-X-MEDIA-SEQUENCE:{seq + move["offset"]}',
+              f'#EXT-X-DISCONTINUITY-SEQUENCE:{move["old_disc"] + disc + (0 if tagged else 1)}']
+    first_tag = next((i for i, l in enumerate(out) if l.startswith('#EXT-X-TARGETDURATION')), 1)
+    return '\n'.join(out[:first_tag + 1] + header + out[first_tag + 1:]) + '\n'
+
+def _ended_playlist(key, status):
+    """Empty media playlist with ENDLIST, so players stop cleanly instead of waiting."""
+    seq, count, disc = _variant_state.get(key, (0, 0, 0))
+    return ("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n"
+            f"#EXT-X-MEDIA-SEQUENCE:{seq + count}\n#EXT-X-DISCONTINUITY-SEQUENCE:{disc}\n"
+            f"# Stream ended (status: {status})\n#EXT-X-ENDLIST\n")
+
 class _ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -548,6 +674,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         if is_segment:
             logger.debug("Fetching segment from CDN (uncached): %s" % orig)
+        # Variant playlist whose stream was restarted elsewhere: fetch the new one
+        req_key = norm
+        move = _variant_moves.get(req_key) if _stream_check and not is_segment else None
+        if move:
+            orig = move['url']
         try:
             resp = _fetch_with_retries(orig, headers=upstream_headers, method='GET')
         except Exception as e:
@@ -588,6 +719,31 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 pass
             return
 
+        # Variant playlist gone: restarted stream (follow it) or ended (tell the player)
+        if resp.status_code >= 400 and _stream_check and not is_segment and '/master/' not in orig:
+            gone = _check_stream_gone(req_key, orig)
+            if gone and gone[0] == 'moved':
+                orig = gone[1]
+                move = _variant_moves.get(req_key)
+                try:
+                    resp = _fetch_with_retries(orig, headers=upstream_headers, method='GET')
+                except Exception as e:
+                    logger.error("Fetching the new playlist failed for %s: %s" % (orig, e))
+            elif gone and gone[0] == 'ended':
+                logger.info(f"Stream ended (status: {gone[1]}), telling the player")
+                body = _ended_playlist(req_key, gone[1]).encode('utf-8')
+                try:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/vnd.apple.mpegurl')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.send_header('Cache-Control', 'no-cache')
+                    self.send_header('Connection', 'keep-alive')
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+
         # Pass through other HTTPError statuses (using status_code instead of isinstance)
         if resp.status_code >= 400:
             self.send_response(resp.status_code)
@@ -610,6 +766,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 text = resp.text  # requests handles decompression
                 text = _decode_m3u8_mouflon_files(text)
                 psch, pkey = _extract_psch_and_pkey(text)
+                if _stream_check and '#EXTINF' in text:
+                    if move:
+                        text = _continue_numbering(text, move)
+                    _variant_state[req_key] = _playlist_numbers(text)
 
                 def _inject_and_proxy(abs_url: str) -> str:
                     # Always use v2 (reverse + decrypt algorithm)
@@ -915,6 +1075,7 @@ def main():
     parser.add_argument('--cdn', choices=['auto'] + list(CDN_DOMAINS), default='auto', help='CDN domain for the playlists (default: auto, first one that works)')
     parser.add_argument('--split-audio', action='store_true', help='List the audio as its own rendition in the master playlist (needed for sound with Kodi inputstream.adaptive)')
     parser.add_argument('--no-segment-cache', action='store_true', help='With --split-audio: fetch every segment request from the CDN (no shared cache)')
+    parser.add_argument('--no-stream-check', action='store_true', help='Do not check the stream status when a playlist disappears (default: follow a restarted stream, otherwise tell the player it ended)')
     parser.add_argument('--verbose', action='store_true', help='Enable verbose logging (includes debug messages from ProxyHandler)')
     args = parser.parse_args()
 
@@ -936,6 +1097,9 @@ def main():
 
     global _segment_cache_on
     _segment_cache_on = not args.no_segment_cache
+
+    global _stream_check
+    _stream_check = not args.no_stream_check
 
     # Configure proxy if provided
     if args.proxy:

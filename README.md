@@ -67,6 +67,8 @@ The proxy accepts the following command-line arguments:
 
 - `--no-segment-cache` (optional, flag): With `--split-audio`, fetch every segment request from the CDN instead of sharing one download between the video and audio request. Only meant for comparison tests.
 
+- `--no-stream-check` (optional, flag): Turns off the stream check. By default, when a stream playlist disappears, the proxy asks Stripchat for the stream status: if the model is still public (stream restarted), it follows the new playlist; otherwise (group show, private, offline) it tells the player that the stream has ended.
+
 - `--verbose` (optional, flag): Enables verbose logging, which includes debug messages from the proxy handler in addition to standard info logs. Useful for troubleshooting.
 
 - `-h` or `--help`: Displays help information about all available arguments.
@@ -84,6 +86,9 @@ The proxy accepts the following command-line arguments:
 - Picks a working CDN domain automatically (`--cdn auto`).
 - Rewritten playlists use relative URLs, so the proxy also works behind a reverse proxy.
 - `/proxy/health` endpoint for monitoring.
+- Sound with Kodi inputstream.adaptive (`--split-audio`); every segment is still fetched from the CDN only once.
+- Follows a restarted stream on its new server (continued numbering, standard HLS `#EXT-X-DISCONTINUITY`).
+- Ends playback cleanly when the model goes to a group show, private or offline (standard HLS `#EXT-X-ENDLIST`), instead of a frozen picture.
 
 ## Health check
 
