@@ -91,6 +91,7 @@ STATUS_TTL = 10         # players ask every 2 s, for video and audio, so keep th
 _variant_moves = {}     # requested variant URL -> new upstream URL plus sequence numbers to continue from
 _variant_state = {}     # requested variant URL -> (media sequence, segments, discontinuity sequence) last served
 _move_lock = threading.Lock()
+_gone_quiet = {}        # requested variant URL -> time of the last check that found nothing to do
 
 # Global flag to halt requests after key fault detection
 _key_fault_detected = False
@@ -369,6 +370,9 @@ def _check_stream_gone(key, url):
     model_id, suffix = _variant_model(url)
     if not model_id:
         return None
+    # A short hiccup was just checked: do not probe all CDN domains again on every poll
+    if time.time() - _gone_quiet.get(key, 0) < STATUS_TTL:
+        return None
     info = _cam_status(model_id)
     if info is None:
         return None
@@ -377,6 +381,7 @@ def _check_stream_gone(key, url):
         return ('ended', status if is_live else 'offline')
 
     # Still public: the stream was restarted, probably on another server. Find the same quality again.
+    _gone_quiet[key] = time.time()
     master_url = _pick_cdn(stream_name)
     if not master_url:
         return None
@@ -410,6 +415,7 @@ def _check_stream_gone(key, url):
     new_url = urllib.parse.urlunsplit((pr.scheme, pr.netloc, pr.path, urllib.parse.urlencode({k: v[0] for k, v in q.items()}), ''))
     if _normalize_strip_psch_pkey(new_url) == _normalize_strip_psch_pkey(url):
         return None  # same playlist, nothing moved
+    _gone_quiet.pop(key, None)
     with _move_lock:
         seq, count, disc = _variant_state.get(key, (0, 0, 0))
         _variant_moves[key] = {'url': new_url, 'old_end': seq + count, 'old_disc': disc, 'first': None, 'offset': 0}
